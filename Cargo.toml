@@ -1,0 +1,16 @@
+[package]
+name = "uma_assets_download_proxy"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+fast-socks5 = "1.0.0"
+windows-sys = {version = "0.101.0", features = [
+    "Win32_Networking_WinSock",
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader"
+]}
