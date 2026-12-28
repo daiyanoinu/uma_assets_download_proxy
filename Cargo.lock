@@ -218,6 +218,7 @@ name = "uma_assets_download_proxy"
 version = "0.1.0"
 dependencies = [
  "fast-socks5",
+ "libc",
  "tokio",
  "windows-sys 0.101.0",
 ]

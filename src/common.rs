@@ -34,13 +34,10 @@ pub struct BridgeTargetInfo{
 static BRIDGE_TARGET_INFO_MAP:LazyLock<RwLock<HashMap<u16,Arc<BridgeTargetInfo>>>> = LazyLock::new(||RwLock::new(HashMap::new()));
 
 pub fn take_bridge_target_info(port:u16) -> Option<Arc<BridgeTargetInfo>>{
-    let res=BRIDGE_TARGET_INFO_MAP.write().ok()?.remove(&port);
-    log(format!("Bridge target info removed: {}, {:?}", port,res));
-    res
+    BRIDGE_TARGET_INFO_MAP.write().ok()?.remove(&port)
 }
 
 pub fn insert_bridge_target_info(port:u16, target:BridgeTargetInfo){
-    log(format!("Inserting bridge target info for {}, {:?}", port,target));
     if let Ok(mut guard)=BRIDGE_TARGET_INFO_MAP.write(){
         guard.insert(port, Arc::new(target));
     }

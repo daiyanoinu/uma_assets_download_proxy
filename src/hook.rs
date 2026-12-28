@@ -13,10 +13,11 @@ mod windows_hook {
     use crate::common::BridgeTargetInfo;
     use std::ffi::c_int;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use windows_sys::Win32::Networking::WinSock::{bind, getsockname, ADDRINFOW, AF_INET, AF_INET6, IN6_ADDR, IN_ADDR, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR};
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleHandleW, GetProcAddress,
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, getsockname, ADDRINFOW, AF_INET, AF_INET6, IN6_ADDR, IN_ADDR, SOCKADDR,
+        SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::{s, w};
 
     type GetAddrInfoWFn = extern "system" fn(
@@ -37,7 +38,10 @@ mod windows_hook {
                 if let Some(get_addr_info_w_addr) =
                     GetProcAddress(ws2_32_module, s!("GetAddrInfoW"))
                 {
-                    hook(get_addr_info_w_addr as usize, get_addr_info_w as *const () as usize);
+                    hook(
+                        get_addr_info_w_addr as usize,
+                        get_addr_info_w as *const () as usize,
+                    );
                 }
                 if let Some(connect_addr) = GetProcAddress(ws2_32_module, s!("connect")) {
                     hook(connect_addr as usize, connect as *const () as usize);
@@ -73,14 +77,14 @@ mod windows_hook {
             unsafe { std::mem::transmute(get_trampoline(get_addr_info_w as *const () as usize)) };
         let rc = orig_fn(node_name, service_name, hints, result);
         if rc == 0 && !node_name.is_null() && !result.is_null() {
-            let domain = unsafe{ pcwstr_to_string(node_name) }.unwrap();
+            let domain = unsafe { pcwstr_to_string(node_name) }.unwrap();
             if !common::is_host_match(&domain) {
                 return rc;
             }
-            let mut cur = unsafe{ *result };
+            let mut cur = unsafe { *result };
             let mut ips: Vec<IpAddr> = Vec::new();
             while !cur.is_null() {
-                let addr = unsafe{ *cur };
+                let addr = unsafe { *cur };
                 if let Some(ip) = get_addr(addr.ai_addr, addr.ai_addrlen as i32) {
                     ips.push(ip.ip());
                 }
@@ -92,10 +96,10 @@ mod windows_hook {
     }
 
     unsafe extern "system" fn connect(s: SOCKET, name: *mut SOCKADDR, name_len: c_int) -> c_int {
-        let orig_fn: connectFn = unsafe{ std::mem::transmute(get_trampoline(connect as *const () as _)) };
+        let orig_fn: connectFn =
+            unsafe { std::mem::transmute(get_trampoline(connect as *const () as _)) };
         if let Some(ip) = get_addr(name, name_len) {
-            if let common::ConnectDecision::Redirect { sockaddr, domain } = common::decide(ip)
-            {
+            if let common::ConnectDecision::Redirect { sockaddr, domain } = common::decide(ip) {
                 let (win_sockaddr, size) = make_sockaddr(sockaddr);
                 if let Some(target) = ensure_local_port(s) {
                     common::insert_bridge_target_info(
@@ -103,7 +107,7 @@ mod windows_hook {
                         BridgeTargetInfo { addr: ip, domain },
                     );
                 }
-                let res = unsafe{ orig_fn(s, &win_sockaddr as *const _, size as _) };
+                let res = unsafe { orig_fn(s, &win_sockaddr as *const _, size as _) };
                 return res;
             }
         }
@@ -139,7 +143,8 @@ mod windows_hook {
         let mut addr: SOCKADDR_IN = unsafe { std::mem::zeroed() };
         let mut len = size_of::<SOCKADDR_IN>() as i32;
 
-        let ret = unsafe { getsockname(s, &mut addr as *mut SOCKADDR_IN as *mut SOCKADDR, &mut len) };
+        let ret =
+            unsafe { getsockname(s, &mut addr as *mut SOCKADDR_IN as *mut SOCKADDR, &mut len) };
         if ret == SOCKET_ERROR {
             return None;
         }
@@ -199,7 +204,7 @@ mod windows_hook {
                     {
                         return None;
                     }
-                    let sin =  &*(addr as *const SOCKADDR_IN);
+                    let sin = &*(addr as *const SOCKADDR_IN);
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
                     let port = u16::from_be(sin.sin_port);
                     Some(SocketAddr::new(IpAddr::from(ip), port))
@@ -210,7 +215,7 @@ mod windows_hook {
                     {
                         return None;
                     }
-                    let sin6 = &*(addr as *const SOCKADDR_IN6) ;
+                    let sin6 = &*(addr as *const SOCKADDR_IN6);
                     let ip = Ipv6Addr::from(sin6.sin6_addr.u.Byte);
                     let port = u16::from_be(sin6.sin6_port);
                     Some(SocketAddr::new(IpAddr::from(ip), port))
@@ -223,8 +228,260 @@ mod windows_hook {
 
 #[cfg(target_os = "android")]
 mod android_hook {
-    use crate::api::Api;
-    use std::ffi::c_void;
+    use crate::api::{get_trampoline, hook};
+    use crate::common::{self, BridgeTargetInfo, ConnectDecision};
+    use libc::{
+        addrinfo, bind, c_char, c_int, c_void, dlsym, getsockname, getsockopt, in_addr,
+        sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t, AF_INET, AF_INET6, RTLD_DEFAULT,
+        SOCK_STREAM, SOL_SOCKET, SO_TYPE,
+    };
+    use std::ffi::CStr;
+    use std::mem::{size_of, zeroed};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-    pub fn init() {}
+    type GetAddrInfoFn = unsafe extern "C" fn(
+        node: *const c_char,
+        service: *const c_char,
+        hints: *const addrinfo,
+        res: *mut *mut addrinfo,
+    ) -> c_int;
+
+    type ConnectFn =
+        unsafe extern "C" fn(sockfd: c_int, addr: *const sockaddr, addrlen: socklen_t) -> c_int;
+
+    pub fn init() {
+        unsafe {
+            let dns_sym = dlsym(RTLD_DEFAULT, c"getaddrinfo".as_ptr());
+            if !dns_sym.is_null() {
+                let _ = hook(dns_sym as usize, get_addr_info as *const () as usize);
+            }
+            let conn_sym = dlsym(RTLD_DEFAULT, c"connect".as_ptr());
+            if !conn_sym.is_null() {
+                let _ = hook(conn_sym as usize, connect as *const () as usize);
+            }
+        }
+    }
+
+    unsafe extern "C" fn get_addr_info(
+        node: *const c_char,
+        service: *const c_char,
+        hints: *const addrinfo,
+        res: *mut *mut addrinfo,
+    ) -> c_int {
+        let tramp = get_trampoline(get_addr_info as *const () as usize);
+        if tramp == 0 {
+            return -1;
+        }
+        let orig_fn: GetAddrInfoFn = std::mem::transmute(tramp);
+        let rc = orig_fn(node, service, hints, res);
+
+        if rc == 0 && !node.is_null() && !res.is_null() {
+            if let Ok(domain) = unsafe{ CStr::from_ptr(node) }.to_str() {
+                if common::is_host_match(&domain.to_string()) {
+                    let mut cur = unsafe{ *res };
+                    let mut ips = Vec::new();
+                    let mut guard = 0usize;
+                    while !cur.is_null() && guard < 64 {
+                        guard += 1;
+                        let info = unsafe{ &*cur };
+                        if let Some(sa) = unsafe{ parse_sockaddr(info.ai_addr, info.ai_addrlen) } {
+                            ips.push(sa.ip());
+                        }
+                        cur = info.ai_next;
+                    }
+                    if !ips.is_empty() {
+                        common::add_dns_record(domain.to_string(), ips);
+                    }
+                }
+            }
+        }
+        rc
+    }
+
+    unsafe extern "C" fn connect(
+        sockfd: c_int,
+        addr: *const sockaddr,
+        addrlen: socklen_t,
+    ) -> c_int {
+        let tramp = get_trampoline(connect as *const () as usize);
+        if tramp == 0 {
+            return -1;
+        }
+        let orig_fn: ConnectFn = std::mem::transmute(tramp);
+
+        if let Some(target_addr) = parse_sockaddr(addr, addrlen) {
+            if let ConnectDecision::Redirect { sockaddr, domain } = common::decide(target_addr) {
+                let (storage, size) = make_sockaddr_storage(sockaddr);
+                let family = if sockaddr.is_ipv4() {
+                    AF_INET
+                } else {
+                    AF_INET6
+                };
+                if let Some(local_port) = ensure_local_port(sockfd, family) {
+                    common::insert_bridge_target_info(
+                        local_port,
+                        BridgeTargetInfo {
+                            addr: target_addr,
+                            domain,
+                        },
+                    );
+                }
+                return orig_fn(
+                    sockfd,
+                    &storage as *const sockaddr_storage as *const sockaddr,
+                    size,
+                );
+            }
+        }
+
+        orig_fn(sockfd, addr, addrlen)
+    }
+
+    unsafe fn get_local_port(sockfd: c_int) -> Option<u16> {
+        let mut storage: sockaddr_storage = zeroed();
+        let mut len = size_of::<sockaddr_storage>() as socklen_t;
+        if getsockname(sockfd, &mut storage as *mut _ as *mut sockaddr, &mut len) != 0 {
+            return None;
+        }
+        match storage.ss_family as c_int {
+            AF_INET => {
+                let sin = &*(&storage as *const _ as *const sockaddr_in);
+                let port = u16::from_be(sin.sin_port);
+                (port != 0).then_some(port)
+            }
+            AF_INET6 => {
+                let sin6 = &*(&storage as *const _ as *const sockaddr_in6);
+                let port = u16::from_be(sin6.sin6_port);
+                (port != 0).then_some(port)
+            }
+            _ => None,
+        }
+    }
+
+    unsafe fn ensure_local_port(sockfd: c_int, family: c_int) -> Option<u16> {
+        if let Some(port) = get_local_port(sockfd) {
+            return Some(port);
+        }
+
+        let mut sock_type: c_int = 0;
+        let mut opt_len = size_of::<c_int>() as socklen_t;
+        if unsafe {
+            getsockopt(
+                sockfd,
+                SOL_SOCKET,
+                SO_TYPE,
+                &mut sock_type as *mut _ as *mut c_void,
+                &mut opt_len,
+            )
+        } != 0
+            || sock_type != SOCK_STREAM
+        {
+            return None;
+        }
+
+        let rc = if family == AF_INET {
+            let mut local: sockaddr_in = zeroed();
+            local.sin_family = AF_INET as libc::sa_family_t;
+            local.sin_port = 0;
+            local.sin_addr = in_addr {
+                s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+            };
+            unsafe {
+                bind(
+                    sockfd,
+                    &local as *const sockaddr_in as *const sockaddr,
+                    size_of::<sockaddr_in>() as socklen_t,
+                )
+            }
+        } else {
+            let mut local: sockaddr_in6 = zeroed();
+            local.sin6_family = AF_INET6 as libc::sa_family_t;
+            local.sin6_port = 0;
+            local.sin6_addr.s6_addr = Ipv6Addr::LOCALHOST.octets();
+            unsafe {
+                bind(
+                    sockfd,
+                    &local as *const sockaddr_in6 as *const sockaddr,
+                    size_of::<sockaddr_in6>() as socklen_t,
+                )
+            }
+        };
+
+        if rc != 0 {
+            return None;
+        }
+        get_local_port(sockfd)
+    }
+
+    unsafe fn parse_sockaddr(addr: *const sockaddr, len: socklen_t) -> Option<SocketAddr> {
+        if addr.is_null() {
+            return None;
+        }
+        match (*addr).sa_family as c_int {
+            AF_INET => {
+                if (len as usize) < size_of::<sockaddr_in>() {
+                    return None;
+                }
+                let sin = &*(addr as *const sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let port = u16::from_be(sin.sin_port);
+                Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+            }
+            AF_INET6 => {
+                if (len as usize) < size_of::<sockaddr_in6>() {
+                    return None;
+                }
+                let sin6 = &*(addr as *const sockaddr_in6);
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                let port = u16::from_be(sin6.sin6_port);
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    ip,
+                    port,
+                    sin6.sin6_flowinfo,
+                    sin6.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    fn make_sockaddr_storage(addr: SocketAddr) -> (sockaddr_storage, socklen_t) {
+        let mut storage: sockaddr_storage = unsafe { zeroed() };
+        match addr {
+            SocketAddr::V4(v4) => {
+                let sin = sockaddr_in {
+                    sin_family: AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin as *const sockaddr_in as *const u8,
+                        &mut storage as *mut sockaddr_storage as *mut u8,
+                        size_of::<sockaddr_in>(),
+                    );
+                }
+                (storage, size_of::<sockaddr_in>() as socklen_t)
+            }
+            SocketAddr::V6(v6) => {
+                let mut sin6: sockaddr_in6 = unsafe { zeroed() };
+                sin6.sin6_family = AF_INET6 as libc::sa_family_t;
+                sin6.sin6_port = v6.port().to_be();
+                sin6.sin6_flowinfo = v6.flowinfo();
+                sin6.sin6_addr.s6_addr = v6.ip().octets();
+                sin6.sin6_scope_id = v6.scope_id();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &sin6 as *const sockaddr_in6 as *const u8,
+                        &mut storage as *mut sockaddr_storage as *mut u8,
+                        size_of::<sockaddr_in6>(),
+                    );
+                }
+                (storage, size_of::<sockaddr_in6>() as socklen_t)
+            }
+        }
+    }
 }
