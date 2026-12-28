@@ -1,0 +1,128 @@
+name: Build and Release (Windows DLL & Android SO)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release Tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  LIB_NAME: uma_assets_download_proxy
+  # 如果你的 Android 项目还需要 armeabi-v7a，可把下面改成 arm64-v8a,armeabi-v7a 并调整上传步骤
+  ANDROID_ARCH: arm64-v8a
+  ANDROID_TARGET: aarch64-linux-android
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64 .dll)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build DLL
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Rename and stage DLL
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item "target/x86_64-pc-windows-msvc/release/${{ env.LIB_NAME }}.dll" "dist/${{ env.LIB_NAME }}.dll"
+
+      - name: Upload Windows DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dll
+          path: dist/${{ env.LIB_NAME }}.dll
+
+  build-android:
+    name: Build Android (arm64-v8a .so)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.ANDROID_TARGET }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          local-cache: true
+
+      - name: Build SO with cargo-ndk
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          cargo ndk -t ${{ env.ANDROID_ARCH }} -o ./dist build --release
+
+      - name: Verify SO file
+        run: |
+          ls -la ./dist/${{ env.ANDROID_ARCH }}/
+          mv ./dist/${{ env.ANDROID_ARCH }}/lib${{ env.LIB_NAME }}.so ./dist/lib${{ env.LIB_NAME }}.so
+
+      - name: Upload Android SO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-so
+          path: dist/lib${{ env.LIB_NAME }}.so
+
+  release:
+    name: Create GitHub Release
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows DLL
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-dll
+          path: release-assets
+
+      - name: Download Android SO
+        uses: actions/download-artifact@v4
+        with:
+          name: android-so
+          path: release-assets
+
+      - name: List assets to upload
+        run: ls -la release-assets
+
+      - name: Upload to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Release ${{ inputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.dll
+            release-assets/*.so
