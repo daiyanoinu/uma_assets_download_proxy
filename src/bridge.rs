@@ -22,22 +22,27 @@ pub fn start_bridge() {
                 }
             };
             runtime.block_on(async {
-                run_bridge().await;
+                run_bridge().await.unwrap_or_else(|e| log(format!("Failed to start bridge: {}", e)))
             })
         });
 }
-async fn run_bridge() {
-    let listener = TcpListener::bind(format!("127.0.0.1:{}",get_config().read().unwrap().port))
-    .await
-    .unwrap();
-    loop {
-        let (stream, addr) = listener.accept().await.unwrap();
-        tokio::spawn(async move {
-            if let Err(e)=handle_client(stream, addr).await{
-                log(e.to_string())
+async fn run_bridge()->Result<(),String> {
+    if let Ok(config)=get_config().read(){
+        let addr=format!("{}:{}",config.ip,config.port);
+        drop(config);
+        if let Ok(listener) = TcpListener::bind(addr)
+            .await{
+            loop {
+                let (stream, addr) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    if let Err(e)=handle_client(stream, addr).await{
+                        log(e.to_string())
+                    }
+                });
             }
-        });
+        }
     }
+    Ok(())
 }
 
 async fn handle_client(
@@ -52,7 +57,7 @@ async fn handle_client(
     let (socks_ip,socks_port)=if let Ok(guard)=config.read(){
         (guard.socks_ip.clone(),guard.socks_port)
     }else {
-        return Err(format!("Config read failed: {}", config.read().unwrap().socks_ip).into());
+        return Err("Config read failed".into());
     };
     let mut upstream =
         socks5_connect(socks_ip,socks_port,info.domain.clone().unwrap_or(info.addr.ip().to_string()),info.addr.port()).await?;
