@@ -77,7 +77,20 @@ jobs:
         id: setup-ndk
         with:
           ndk-version: r27c
-          local-cache: true
+          local-cache: false
+
+      - name: Verify NDK path
+        run: |
+          echo "NDK path: ${{ steps.setup-ndk.outputs.ndk-path }}"
+          ls -la "${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+
+      - name: Build SO with cargo-ndk
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ""
+        run: |
+          cargo ndk -t ${{ env.ANDROID_ARCH }} --platform 21 -o ./dist build --release
 
       - name: Build SO with cargo-ndk
         env:
