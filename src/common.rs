@@ -153,12 +153,12 @@ pub fn insert_bridge_target_info(port:u16, target:SocketAddr){
     }
 }
 
-static DNS_RECORD: LazyLock<RwLock<HashMap<IpAddr,String>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static DNS_RECORD: LazyLock<RwLock<HashSet<IpAddr>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
 
 pub fn add_dns_record(domain: String, ips: Vec<IpAddr>) {
     if let Ok(mut guard) = DNS_RECORD.write() {
-        guard.extend(ips.iter().map(|ip|(ip.clone(),domain.clone())));
+        guard.extend(ips);
     }
 }
 
@@ -178,7 +178,7 @@ pub fn decide(dst_addr: SocketAddr) -> ConnectDecision {
         if !guard.enable{
             return ConnectDecision::Passthrough;
         }
-        if let Some(domain)=get_domain(&dst_addr.ip()){
+        if is_ip_matched(&dst_addr.ip()){
             return ConnectDecision::Redirect {
                 sockaddr: SocketAddr::new(IpAddr::from(guard.ip.parse::<Ipv4Addr>().unwrap()), guard.port),
             };
@@ -188,16 +188,17 @@ pub fn decide(dst_addr: SocketAddr) -> ConnectDecision {
     ConnectDecision::Passthrough
 }
 
-pub fn is_host_match(host: &String) -> bool {
+pub fn is_host_matched(host: &String) -> bool {
     if let Ok(guard) = get_config().read(){
         return guard.target_hosts.contains(host);
     }
     false
 }
 
-fn get_domain(ip: &IpAddr) -> Option<String> {
+fn is_ip_matched(ip: &IpAddr) -> bool {
     if let Ok(guard) = DNS_RECORD.read() {
-        return guard.get(ip).cloned();
+        return guard.contains(ip);
     }
-    None
+    false
 }
+

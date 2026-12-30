@@ -170,7 +170,7 @@ mod windows_hook {
         let rc = orig_fn(node_name, service_name, hints, result);
         if rc == 0 && !node_name.is_null() && !result.is_null() {
             let domain = unsafe { pcwstr_to_string(node_name) }.unwrap();
-            if !common::is_host_match(&domain) {
+            if !common::is_host_matched(&domain) {
                 return rc;
             }
             let mut cur = unsafe { *result };
@@ -366,7 +366,7 @@ mod android_hook {
 
         if rc == 0 && !node.is_null() && !res.is_null() {
             if let Ok(domain) = unsafe { CStr::from_ptr(node) }.to_str() {
-                if common::is_host_match(&domain.to_string()) {
+                if common::is_host_matched(&domain.to_string()) {
                     let mut cur = unsafe { *res };
                     let mut ips = Vec::new();
                     let mut guard = 0usize;

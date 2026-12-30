@@ -24,7 +24,7 @@ pub fn start_bridge()->Result<(),String> {
             runtime.block_on(async {
                 run_bridge().await.unwrap_or_else(|e| log(format!("Failed to start bridge: {}", e)))
             })
-        }){ 
+        }){
          return Err(format!("Failed to start bridge: {}", e));
     }
     Ok(())
