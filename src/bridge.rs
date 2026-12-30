@@ -7,8 +7,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
-pub fn start_bridge() {
-    let _ = std::thread::Builder::new()
+pub fn start_bridge()->Result<(),String> {
+    if let Err(e)=std::thread::Builder::new()
         .name("hachimi-download-bridge".to_string())
         .spawn(|| {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -24,7 +24,10 @@ pub fn start_bridge() {
             runtime.block_on(async {
                 run_bridge().await.unwrap_or_else(|e| log(format!("Failed to start bridge: {}", e)))
             })
-        });
+        }){ 
+         return Err(format!("Failed to start bridge: {}", e));
+    }
+    Ok(())
 }
 async fn run_bridge()->Result<(),String> {
     if let Ok(config)=get_config().read(){
@@ -49,8 +52,8 @@ async fn handle_client(
     mut client: TcpStream,
     target: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let info = match common::take_bridge_target_info(target.port()) {
-        Some(info) => info,
+    let addr = match common::take_bridge_target_info(target.port()) {
+        Some(addr) => addr,
         None => return Err(format!("bridge target {} not found",target.port()).into()),
     };
     let config=common::get_config();
@@ -60,7 +63,7 @@ async fn handle_client(
         return Err("Config read failed".into());
     };
     let mut upstream =
-        socks5_connect(socks_ip,socks_port,info.domain.clone().unwrap_or(info.addr.ip().to_string()),info.addr.port()).await?;
+        socks5_connect(socks_ip, socks_port, addr.ip().to_string(), addr.port()).await?;
     if let Err(e)=tokio::io::copy_bidirectional(&mut client, &mut upstream).await{
         log(format!("copy_bidirectional error {}",&e.to_string()))
     }

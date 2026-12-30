@@ -1,21 +1,113 @@
+use crate::api::{get_api, get_trampoline, hook, log};
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::ptr::null;
+use std::sync::{LazyLock, RwLock};
+
 pub fn init() {
     #[cfg(target_os = "windows")]
     windows_hook::init();
 
     #[cfg(target_os = "android")]
     android_hook::init();
+
+    LibNative_Tempest_Downloader::init();
+}
+
+#[allow(non_snake_case)]
+pub mod LibNative_Tempest_Downloader {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::sync::{LazyLock, RwLock};
+    use crate::api::{get_api, get_trampoline, hook, log};
+
+    static mut RESTART_ADDR: usize = 0;
+
+    type RestartFn = extern "C" fn(this: *const c_void, immediately: bool);
+
+    type DisposeFn = extern "C" fn(this: *const c_void, disposing: bool);
+
+    type StartFn = extern "C" fn(this: *const c_void, handler: *const c_void) -> *const c_void;
+
+    static DOWNLOADER_INSTANCES: LazyLock<RwLock<HashSet<usize>>> =
+        LazyLock::new(|| RwLock::new(HashSet::new()));
+
+    extern "C" fn dispose(this: *const c_void, disposing: bool) {
+        if let Ok(mut instances) = DOWNLOADER_INSTANCES.write() {
+            instances.remove(&(this as usize));
+        }
+        let orig_fn: DisposeFn =
+            unsafe { std::mem::transmute(get_trampoline(dispose as *const () as _)) };
+        orig_fn(this, disposing);
+    }
+
+    extern "C" fn start(this: *const c_void, handler: *const c_void) -> *const c_void {
+        if let Ok(mut instances) = DOWNLOADER_INSTANCES.write() {
+            instances.insert(this as usize);
+        }
+        let orig_fn: StartFn =
+            unsafe { std::mem::transmute(get_trampoline(start as *const () as _)) };
+        orig_fn(this, handler)
+    }
+
+    pub fn restart() {
+        unsafe {
+            if RESTART_ADDR == 0 {
+                return;
+            }
+        }
+        let restart_fn: RestartFn = unsafe { std::mem::transmute(RESTART_ADDR) };
+        if let Ok(guard) = DOWNLOADER_INSTANCES.read() {
+            for inst in &*guard {
+                restart_fn(inst.clone() as _, true);
+            }
+        }
+    }
+
+    pub fn init(){
+        if let Some(api) = get_api() {
+            unsafe {
+                let native = (api.il2cpp_get_assembly_image)(c"LibNative.Runtime".as_ptr());
+                if native.is_null() {
+                    log("Not found LibNative.Runtime Image".to_string());
+                    return;
+                }
+                let downloader = (api.il2cpp_get_class)(
+                    native,
+                    c"LibNative.Tempest".as_ptr(),
+                    c"Downloader".as_ptr(),
+                );
+                if downloader.is_null() {
+                    log("Not found LibNative.Tempest.Downloader Class".to_string());
+                    return;
+                }
+                let _start = (api.il2cpp_get_method_addr)(downloader, c"Start".as_ptr(), 1);
+                let _dispose = (api.il2cpp_get_method_addr)(downloader, c"Dispose".as_ptr(), 1);
+                RESTART_ADDR = (api.il2cpp_get_method_addr)(downloader, c"Restart".as_ptr(), 1) as _;
+                if !_start.is_null() {
+                    hook(_start as _, start as *const () as _);
+                } else {
+                    log("Not found Start Method".to_string());
+                }
+                if !_dispose.is_null() {
+                    hook(_dispose as _, dispose as *const () as _);
+                } else {
+                    log("Not found Dispose Method".to_string());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod windows_hook {
     use crate::api::{get_trampoline, hook};
     use crate::common;
-    use crate::common::BridgeTargetInfo;
     use std::ffi::c_int;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use windows_sys::Win32::Networking::WinSock::{
-        bind, getsockname, ADDRINFOW, AF_INET, AF_INET6, IN6_ADDR, IN_ADDR, SOCKADDR,
-        SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
+        ADDRINFOW, AF_INET, AF_INET6, IN_ADDR, IN6_ADDR, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+        SOCKET, SOCKET_ERROR, bind, getsockname,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::{s, w};
@@ -98,14 +190,11 @@ mod windows_hook {
     unsafe extern "system" fn connect(s: SOCKET, name: *mut SOCKADDR, name_len: c_int) -> c_int {
         let orig_fn: connectFn =
             unsafe { std::mem::transmute(get_trampoline(connect as *const () as _)) };
-        if let Some(ip) = get_addr(name, name_len) {
-            if let common::ConnectDecision::Redirect { sockaddr, domain } = common::decide(ip) {
+        if let Some(addr) = get_addr(name, name_len) {
+            if let common::ConnectDecision::Redirect { sockaddr } = common::decide(addr) {
                 let (win_sockaddr, size) = make_sockaddr(sockaddr);
                 if let Some(target) = ensure_local_port(s) {
-                    common::insert_bridge_target_info(
-                        target,
-                        BridgeTargetInfo { addr: ip, domain },
-                    );
+                    common::insert_bridge_target_info(target, addr);
                 }
                 let res = unsafe { orig_fn(s, &win_sockaddr as *const _, size as _) };
                 return res;
@@ -231,9 +320,9 @@ mod android_hook {
     use crate::api::{get_trampoline, hook};
     use crate::common::{self, BridgeTargetInfo, ConnectDecision};
     use libc::{
-        addrinfo, bind, c_char, c_int, c_void, dlsym, getsockname, getsockopt, in_addr,
-        sockaddr, sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t, AF_INET, AF_INET6, RTLD_DEFAULT,
-        SOCK_STREAM, SOL_SOCKET, SO_TYPE,
+        AF_INET, AF_INET6, RTLD_DEFAULT, SO_TYPE, SOCK_STREAM, SOL_SOCKET, addrinfo, bind, c_char,
+        c_int, c_void, dlsym, getsockname, getsockopt, in_addr, sockaddr, sockaddr_in,
+        sockaddr_in6, sockaddr_storage, socklen_t,
     };
     use std::ffi::CStr;
     use std::mem::{size_of, zeroed};
@@ -276,15 +365,15 @@ mod android_hook {
         let rc = orig_fn(node, service, hints, res);
 
         if rc == 0 && !node.is_null() && !res.is_null() {
-            if let Ok(domain) = unsafe{ CStr::from_ptr(node) }.to_str() {
+            if let Ok(domain) = unsafe { CStr::from_ptr(node) }.to_str() {
                 if common::is_host_match(&domain.to_string()) {
-                    let mut cur = unsafe{ *res };
+                    let mut cur = unsafe { *res };
                     let mut ips = Vec::new();
                     let mut guard = 0usize;
                     while !cur.is_null() && guard < 64 {
                         guard += 1;
-                        let info = unsafe{ &*cur };
-                        if let Some(sa) = unsafe{ parse_sockaddr(info.ai_addr, info.ai_addrlen) } {
+                        let info = unsafe { &*cur };
+                        if let Some(sa) = unsafe { parse_sockaddr(info.ai_addr, info.ai_addrlen) } {
                             ips.push(sa.ip());
                         }
                         cur = info.ai_next;
@@ -310,7 +399,7 @@ mod android_hook {
         let orig_fn: ConnectFn = std::mem::transmute(tramp);
 
         if let Some(target_addr) = parse_sockaddr(addr, addrlen) {
-            if let ConnectDecision::Redirect { sockaddr, domain } = common::decide(target_addr) {
+            if let ConnectDecision::Redirect { sockaddr } = common::decide(target_addr) {
                 let (storage, size) = make_sockaddr_storage(sockaddr);
                 let family = if sockaddr.is_ipv4() {
                     AF_INET

@@ -29,6 +29,14 @@ pub struct Api {
         orig_addr: *mut c_void,
         hook_addr: *mut c_void,
     ) -> *mut c_void,
+    pub il2cpp_get_assembly_image: unsafe extern "C" fn(assembly_name: *const c_char) -> *const c_void,
+    pub il2cpp_get_class: unsafe extern "C" fn(
+        image: *const c_void, namespace: *const c_char, class_name: *const c_char
+    ) -> *mut c_void,
+    pub il2cpp_get_method_addr: unsafe extern "C" fn(
+        class: *mut c_void, name: *const c_char, args_count: i32
+    ) -> *mut c_void,
+
     pub log: unsafe extern "C" fn(level: i32, target: *const c_char, message: *const c_char),
     pub gui_register_menu_section: unsafe extern "C" fn(
         callback: Option<GuiMenuSectionCallback>,
@@ -94,7 +102,7 @@ pub fn unhook(hook_addr: usize) -> bool {
     unsafe { !(api.unhook)(api.interceptor, hook_addr as *mut _).is_null() }
 }
 
-fn hachimi_get_api<T: Copy>(get_api_fn: HachimiGetApiFn, name: &str) -> Option<T> {
+fn get_hachimi_api<T: Copy>(get_api_fn: HachimiGetApiFn, name: &str) -> Option<T> {
     let name = CString::new(name).ok()?;
     let addr = get_api_fn(name.as_ptr());
     if addr.is_null() {
@@ -107,19 +115,22 @@ type HachimiInstanceFn = extern "C" fn() -> *const c_void;
 type HachimiGetInterceptorFn = extern "C" fn(this: *const c_void) -> *const c_void;
 pub fn init(get_api_fn: HachimiGetApiFn) -> bool {
     let hachimi_instance: HachimiInstanceFn =
-        hachimi_get_api(get_api_fn, "hachimi_instance").unwrap();
+        get_hachimi_api(get_api_fn, "hachimi_instance").unwrap();
     let hachimi_get_interceptor: HachimiGetInterceptorFn =
-        hachimi_get_api(get_api_fn, "hachimi_get_interceptor").unwrap();
+        get_hachimi_api(get_api_fn, "hachimi_get_interceptor").unwrap();
     API.set(Api {
         interceptor: hachimi_get_interceptor(hachimi_instance()) as usize,
-        get_base_dir: hachimi_get_api(get_api_fn, "hachimi_get_base_dir").unwrap(),
-        get_trampoline: hachimi_get_api(get_api_fn, "interceptor_get_trampoline_addr").unwrap(),
-        hook: hachimi_get_api(get_api_fn, "interceptor_hook").unwrap(),
-        unhook: hachimi_get_api(get_api_fn, "interceptor_unhook").unwrap(),
-        log: hachimi_get_api(get_api_fn, "log").unwrap(),
-        gui_register_menu_section: hachimi_get_api(get_api_fn, "gui_register_menu_section")
+        get_base_dir: get_hachimi_api(get_api_fn, "hachimi_get_base_dir").unwrap(),
+        get_trampoline: get_hachimi_api(get_api_fn, "interceptor_get_trampoline_addr").unwrap(),
+        hook: get_hachimi_api(get_api_fn, "interceptor_hook").unwrap(),
+        unhook: get_hachimi_api(get_api_fn, "interceptor_unhook").unwrap(),
+        il2cpp_get_assembly_image: get_hachimi_api(get_api_fn, "il2cpp_get_assembly_image").unwrap(),
+        il2cpp_get_class: get_hachimi_api(get_api_fn, "il2cpp_get_class").unwrap(),
+        il2cpp_get_method_addr: get_hachimi_api(get_api_fn, "il2cpp_get_method_addr").unwrap(),
+        log: get_hachimi_api(get_api_fn, "log").unwrap(),
+        gui_register_menu_section: get_hachimi_api(get_api_fn, "gui_register_menu_section")
             .unwrap(),
-        gui_ui_checkbox: hachimi_get_api(get_api_fn, "gui_ui_checkbox").unwrap(),
+        gui_ui_checkbox: get_hachimi_api(get_api_fn, "gui_ui_checkbox").unwrap(),
     })
     .is_ok()
 }

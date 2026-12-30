@@ -3,9 +3,9 @@ use std::ffi::c_void;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use serde::{Deserialize, Serialize};
-use crate::api;
+use crate::{api, common, hook};
 use crate::api::{get_api, log};
 
 #[derive(Debug,Serialize,Deserialize,Clone)]
@@ -70,18 +70,37 @@ pub fn register_gui(){
         unsafe { (api.gui_register_menu_section)(Some(gui), std::ptr::null_mut()) ; }
     }
 }
-extern "C" fn gui(ui: *mut c_void, _: *mut c_void){
-    if let Some(api)=get_api(){
-        if let Ok(config)=get_config().write(){
-            if unsafe { (api.gui_ui_checkbox)(ui,c"启用下载代理".as_ptr(),&config.enable as *const _ as _) }{
-                let old=config.clone();
-                drop(config);
-                save_config(old);
-            }
-        }
+extern "C" fn gui(ui: *mut c_void, _: *mut c_void) {
+    let Some(api) = get_api() else {
+        return;
+    };
 
+    let mut enabled = match get_config().read() {
+        Ok(g) => g.enable,
+        Err(_) => return,
+    };
+
+    let changed = unsafe {
+        (api.gui_ui_checkbox)(
+            ui,
+            c"启用下载代理".as_ptr(),
+            &mut enabled as *mut bool,
+        )
+    };
+
+    if changed {
+        let next = {
+            let Ok(mut guard) = get_config().write() else {
+                return;
+            };
+            guard.enable = enabled;
+            guard.clone()
+        };
+        save_config(next);
+        hook::LibNative_Tempest_Downloader::restart();
     }
 }
+
 
 pub fn get_config() -> &'static RwLock<Config>{
     CONFIG.get().unwrap()
@@ -116,21 +135,21 @@ pub fn get_config_path()->Option<PathBuf>{
     Some(PathBuf::from(api::get_base_dir()?).join(CONFIG_FILENAME))
 }
 
-#[derive(Debug)]
-pub struct BridgeTargetInfo{
-    pub addr:SocketAddr,
-    pub domain:Option<String>,
+// #[derive(Debug)]
+// pub struct BridgeTargetInfo{
+//     pub addr:SocketAddr,
+//     pub domain:Option<String>,
+// }
+
+static BRIDGE_TARGET_MAP:LazyLock<Mutex<HashMap<u16,SocketAddr>>> = LazyLock::new(||Mutex::new(HashMap::new()));
+
+pub fn take_bridge_target_info(port:u16) -> Option<SocketAddr>{
+    BRIDGE_TARGET_MAP.lock().ok()?.remove(&port)
 }
 
-static BRIDGE_TARGET_INFO_MAP:LazyLock<RwLock<HashMap<u16,Arc<BridgeTargetInfo>>>> = LazyLock::new(||RwLock::new(HashMap::new()));
-
-pub fn take_bridge_target_info(port:u16) -> Option<Arc<BridgeTargetInfo>>{
-    BRIDGE_TARGET_INFO_MAP.write().ok()?.remove(&port)
-}
-
-pub fn insert_bridge_target_info(port:u16, target:BridgeTargetInfo){
-    if let Ok(mut guard)=BRIDGE_TARGET_INFO_MAP.write(){
-        guard.insert(port, Arc::new(target));
+pub fn insert_bridge_target_info(port:u16, target:SocketAddr){
+    if let Ok(mut guard)= BRIDGE_TARGET_MAP.lock(){
+        guard.insert(port, target);
     }
 }
 
@@ -147,12 +166,11 @@ pub enum ConnectDecision {
     Passthrough,
     Redirect {
         sockaddr: SocketAddr,
-        domain: Option<String>,
     },
 }
 
-pub fn decide(dst_ip: SocketAddr) -> ConnectDecision {
-    if dst_ip.ip().is_loopback() || dst_ip.ip().is_unspecified() {
+pub fn decide(dst_addr: SocketAddr) -> ConnectDecision {
+    if dst_addr.ip().is_loopback() || dst_addr.ip().is_unspecified() {
         return ConnectDecision::Passthrough;
     }
 
@@ -160,10 +178,9 @@ pub fn decide(dst_ip: SocketAddr) -> ConnectDecision {
         if !guard.enable{
             return ConnectDecision::Passthrough;
         }
-        if let Some(domain)=get_domain(&dst_ip.ip()){
+        if let Some(domain)=get_domain(&dst_addr.ip()){
             return ConnectDecision::Redirect {
-                sockaddr: SocketAddr::new(IpAddr::from(guard.socks_ip.parse::<Ipv4Addr>().unwrap()), guard.port),
-                domain: Some(domain),
+                sockaddr: SocketAddr::new(IpAddr::from(guard.ip.parse::<Ipv4Addr>().unwrap()), guard.port),
             };
         }
 
