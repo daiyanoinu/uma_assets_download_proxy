@@ -318,7 +318,7 @@ mod windows_hook {
 #[cfg(target_os = "android")]
 mod android_hook {
     use crate::api::{get_trampoline, hook};
-    use crate::common::{self, BridgeTargetInfo, ConnectDecision};
+    use crate::common::{self,  ConnectDecision};
     use libc::{
         AF_INET, AF_INET6, RTLD_DEFAULT, SO_TYPE, SOCK_STREAM, SOL_SOCKET, addrinfo, bind, c_char,
         c_int, c_void, dlsym, getsockname, getsockopt, in_addr, sockaddr, sockaddr_in,
@@ -409,10 +409,7 @@ mod android_hook {
                 if let Some(local_port) = ensure_local_port(sockfd, family) {
                     common::insert_bridge_target_info(
                         local_port,
-                        BridgeTargetInfo {
-                            addr: target_addr,
-                            domain,
-                        },
+                        target_addr
                     );
                 }
                 return orig_fn(
